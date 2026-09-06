@@ -1,9 +1,11 @@
-FROM golang:1.20-alpine AS builder
+FROM golang:1.25-alpine AS builder
 
-RUN go install sigs.k8s.io/kubectl-validate@latest
+WORKDIR /workspace
+COPY . .
+RUN CGO_ENABLED=0 go build -mod=vendor -o /kubectl-validate .
 
 FROM scratch
 
-COPY --from=builder /go/bin/kubectl-validate /kubectl-validate
+COPY --from=builder /kubectl-validate /kubectl-validate
 
 ENTRYPOINT ["/kubectl-validate"]

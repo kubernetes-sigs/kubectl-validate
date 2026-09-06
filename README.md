@@ -156,12 +156,9 @@ Example output:
 
 # Usage in CI Systems
 
-> 🚧 COMING SOON: native docker image & GitHub action 🚧
-
 ## GitHub Actions workflows
 
-Here is an example of a simaple GitHub Actions workflow that uses `kubectl-validate` to validate Kubernetes manifests.
-This workflow will run on every pull request to the `main` branch and will fail if any of the manifests in the dir `k8s-manifest/` are invalid.
+Here is an example GitHub Actions workflow that uses the latest released `kubectl-validate` binary to validate Kubernetes manifests. This workflow runs on every pull request to the `main` branch and fails if any manifest in the `k8s-manifest/` directory is invalid.
 
 ```yaml
 name: kubectl-validate
@@ -169,41 +166,51 @@ on:
   pull_request:
     branches:
       - main
-  
+
 jobs:
-  k8sManifestsValidation:
+  validate:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repo content
-        uses: actions/checkout@v3
-        
-      - name: Setup go
-        uses: actions/setup-go@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install kubectl-validate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --repo kubernetes-sigs/kubectl-validate --pattern 'kubectl-validate_linux_amd64.tar.gz'
+          tar -xzf kubectl-validate_linux_amd64.tar.gz kubectl-validate
+          sudo install kubectl-validate /usr/local/bin/kubectl-validate
+
+      - name: Validate Kubernetes manifests
+        run: kubectl-validate ./k8s-manifest/ --version 1.30
+```
+
+If your workflow already sets up Go, you can install from source instead:
+
+```yaml
+      - name: Set up Go
+        uses: actions/setup-go@v5
         with:
-          go-version: '1.20'
-          
+          go-version-file: go.mod
+
       - name: Install kubectl-validate
         run: go install sigs.k8s.io/kubectl-validate@latest
-        
-      - name: Run kubectl-validate
-        run: kubectl-validate ./k8s-manifest/ --version 1.23
 ```
 
 ## Docker
 
-This project doesn't have a native docker image (yet), but you can use the given Dockerfile to build one.
-
-First, you will need to build it from the Dockerfile (final image size is 98MB):
+You can also build and run `kubectl-validate` with Docker.
 
 ```sh
 docker build -t kubectl-validate .
 ```
 
-And then you can run it and mount the directory (`k8s-manifest`) with your manifests:
+Run the image by mounting the directory that contains your manifests:
 
 ```sh
-docker run --volume k8s-manifest:/usr/local/k8s-manifest -it kubectl-validate --version 1.23 /usr/local/k8s-manifest/
-``` 
+docker run --rm --volume "$PWD/k8s-manifest:/manifests:ro" kubectl-validate --version 1.30 /manifests
+```
 
 ## Community, discussion, contribution, and support
 
