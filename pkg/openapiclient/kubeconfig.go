@@ -16,7 +16,7 @@ type kubeConfig struct {
 }
 
 func NewKubeConfig(overrides clientcmd.ConfigOverrides) openapi.Client {
-	return &kubeConfig{}
+	return &kubeConfig{overrides: overrides}
 }
 
 func (k *kubeConfig) Paths() (map[string]openapi.GroupVersion, error) {
