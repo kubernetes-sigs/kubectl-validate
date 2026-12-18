@@ -208,10 +208,10 @@ You can also build and run `kubectl-validate` with Docker.
 docker build -t kubectl-validate .
 ```
 
-Run the image by mounting the directory that contains your manifests:
+Run the image by mounting the directory that contains your manifests. If the directory does not exist, `cd` fails before Docker starts:
 
 ```sh
-docker run --rm --volume "$PWD/k8s-manifest:/manifests:ro" kubectl-validate --version 1.30 /manifests
+(cd ./k8s-manifest && docker run --rm --volume "$PWD:/manifests:ro" kubectl-validate --version 1.30 /manifests)
 ```
 
 ## Community, discussion, contribution, and support
