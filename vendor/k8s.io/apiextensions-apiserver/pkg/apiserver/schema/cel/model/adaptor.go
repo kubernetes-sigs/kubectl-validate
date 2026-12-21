@@ -80,6 +80,17 @@ func (s *Structural) Properties() map[string]common.Schema {
 	return res
 }
 
+func (s *Structural) HasProperties() bool {
+	return s.Structural.Properties != nil
+}
+
+func (s *Structural) Property(key string) (common.Schema, bool) {
+	if prop, ok := s.Structural.Properties[key]; ok {
+		return &Structural{Structural: &prop}, true
+	}
+	return nil, false
+}
+
 func (s *Structural) AdditionalProperties() common.SchemaOrBool {
 	if s.Structural.AdditionalProperties == nil {
 		return nil
@@ -229,7 +240,6 @@ func (s *Structural) XListMapKeys() []string {
 func (s *Structural) AllOf() []common.Schema {
 	var res []common.Schema
 	for _, subSchema := range s.Structural.ValueValidation.AllOf {
-		subSchema := subSchema
 		res = append(res, nestedValueValidationToStructural(&subSchema))
 	}
 	return res
@@ -238,7 +248,6 @@ func (s *Structural) AllOf() []common.Schema {
 func (s *Structural) AnyOf() []common.Schema {
 	var res []common.Schema
 	for _, subSchema := range s.Structural.ValueValidation.AnyOf {
-		subSchema := subSchema
 		res = append(res, nestedValueValidationToStructural(&subSchema))
 	}
 	return res
@@ -247,7 +256,6 @@ func (s *Structural) AnyOf() []common.Schema {
 func (s *Structural) OneOf() []common.Schema {
 	var res []common.Schema
 	for _, subSchema := range s.Structural.ValueValidation.OneOf {
-		subSchema := subSchema
 		res = append(res, nestedValueValidationToStructural(&subSchema))
 	}
 	return res

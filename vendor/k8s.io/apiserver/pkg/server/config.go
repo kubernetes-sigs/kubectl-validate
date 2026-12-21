@@ -19,6 +19,7 @@ package server
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base32"
 	"fmt"
 	"net"
@@ -45,6 +46,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/version"
 	utilwaitgroup "k8s.io/apimachinery/pkg/util/waitgroup"
 	"k8s.io/apiserver/pkg/admission"
+	"k8s.io/apiserver/pkg/admission/plugin/authorizer/conditionsenforcer"
 	"k8s.io/apiserver/pkg/audit"
 	"k8s.io/apiserver/pkg/authentication/authenticator"
 	"k8s.io/apiserver/pkg/authentication/authenticatorfactory"
@@ -65,10 +67,12 @@ import (
 	genericfilters "k8s.io/apiserver/pkg/server/filters"
 	"k8s.io/apiserver/pkg/server/flagz"
 	"k8s.io/apiserver/pkg/server/healthz"
+	"k8s.io/apiserver/pkg/server/loadmetrics"
 	"k8s.io/apiserver/pkg/server/routes"
 	"k8s.io/apiserver/pkg/server/routine"
 	serverstore "k8s.io/apiserver/pkg/server/storage"
 	storagevalue "k8s.io/apiserver/pkg/storage/value"
+	"k8s.io/apiserver/pkg/storage/value/compression"
 	"k8s.io/apiserver/pkg/storageversion"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	utilflowcontrol "k8s.io/apiserver/pkg/util/flowcontrol"
@@ -220,6 +224,11 @@ type Config struct {
 
 	// ResourceTransformers are used to transform resources from and to etcd, e.g. encryption.
 	ResourceTransformers storagevalue.ResourceTransformers
+	// StorageCompressionRules gives each resource's store its compression Rule.
+	// When it's nil, every store gets the zero Rule and writes nothing compressed.
+	// EtcdOptions.ApplyTo fills it from --storage-compression-config only while it's
+	// nil, so a value set before then takes precedence over the flag.
+	StorageCompressionRules compression.ResourceRules
 	// RESTOptionsGetter is used to construct RESTStorage types via the generic registry.
 	RESTOptionsGetter genericregistry.RESTOptionsGetter
 
@@ -279,6 +288,9 @@ type Config struct {
 	// StorageObjectCountTracker is used to keep track of the total number of objects
 	// in the storage per resource, so we can estimate width of incoming requests.
 	StorageObjectCountTracker flowcontrolrequest.StorageObjectCountTracker
+
+	// LoadReporter samples process CPU utilization and request rate for ORCA endpoint load metrics.
+	LoadReporter *loadmetrics.Reporter
 
 	// ShutdownSendRetryAfter dictates when to initiate shutdown of the HTTP
 	// Server during the graceful termination of the apiserver. If true, we wait
@@ -365,6 +377,13 @@ type SecureServingInfo struct {
 	// Values are from tls package constants (https://golang.org/pkg/crypto/tls/#pkg-constants).
 	CipherSuites []uint16
 
+	// CurvePreferences optionally specifies the set of allowed key exchange mechanisms for the server.
+	// The order of the list is ignored, and key exchange mechanisms
+	// are chosen by Go from this list using an internal preference order.
+	// If empty, the default Go curves will be used.
+	// Values are from the Go crypto/tls CurveID constants (https://golang.org/pkg/crypto/tls/#CurveID).
+	CurvePreferences []tls.CurveID
+
 	// HTTP2MaxStreamsPerConnection is the limit that the api server imposes on each client.
 	// A value of zero means to use the default provided by golang's HTTP/2 support.
 	HTTP2MaxStreamsPerConnection int
@@ -387,11 +406,25 @@ type AuthorizationInfo struct {
 	// Authorizer determines whether the subject is allowed to make the request based only
 	// on the RequestURI
 	Authorizer authorizer.Authorizer
+
+	// ConditionalAuthorizationRequestClassifier is a function that returns true if a request with the given attributes supports conditional authorization
+	ConditionalAuthorizationRequestClassifier genericapifilters.ConditionalAuthorizationRequestClassifier
+
+	// ConditionsEnforcerPluginEnabled is set to true by AdmissionOptions when the admission plugin is enabled
+	ConditionsEnforcerPluginEnabled bool
 }
 
 func init() {
 	utilruntime.Must(features.AddFeatureGates(utilfeature.DefaultMutableFeatureGate))
 }
+
+// DefaultMaxPooledEncodeBufferSize is the largest encode buffer capacity, in
+// bytes, retained by the process-wide protobuf serialization pool
+// (runtime.AllocatorPool) when the AllocatorPoolBufferCap feature gate is
+// enabled: large enough to keep pooling typical single-object and
+// streamed-list item responses, small enough that larger objects cannot pin
+// many megabytes of encode buffers for the life of the process.
+const DefaultMaxPooledEncodeBufferSize = 32 * 1024
 
 // NewConfig returns a Config struct with the default values
 func NewConfig(codecs serializer.CodecFactory) *Config {
@@ -500,9 +533,9 @@ func DefaultOpenAPIConfig(getDefinitions openapicommon.GetOpenAPIDefinitions, de
 				Description: "Default Response.",
 			},
 		},
-		GetOperationIDAndTags: apiopenapi.GetOperationIDAndTags,
-		GetDefinitionName:     defNamer.GetDefinitionName,
-		GetDefinitions:        getDefinitions,
+		GetOperationIDAndTagsFromRoute: apiopenapi.GetOperationIDAndTagsFromRoute,
+		GetDefinitionName:              defNamer.GetDefinitionName,
+		GetDefinitions:                 getDefinitions,
 	}
 }
 
@@ -520,9 +553,9 @@ func DefaultOpenAPIV3Config(getDefinitions openapicommon.GetOpenAPIDefinitions, 
 				Description: "Default Response.",
 			},
 		},
-		GetOperationIDAndTags: apiopenapi.GetOperationIDAndTags,
-		GetDefinitionName:     defNamer.GetDefinitionName,
-		GetDefinitions:        getDefinitions,
+		GetOperationIDAndTagsFromRoute: apiopenapi.GetOperationIDAndTagsFromRoute,
+		GetDefinitionName:              defNamer.GetDefinitionName,
+		GetDefinitions:                 getDefinitions,
 	}
 	defaultConfig.Definitions = getDefinitions(func(name string) spec.Ref {
 		defName, _ := defaultConfig.GetDefinitionName(name)
@@ -571,6 +604,18 @@ func (c *Config) AddHealthChecks(healthChecks ...healthz.HealthChecker) {
 	c.HealthzChecks = append(c.HealthzChecks, healthChecks...)
 	c.LivezChecks = append(c.LivezChecks, healthChecks...)
 	c.ReadyzChecks = append(c.ReadyzChecks, healthChecks...)
+}
+
+// AddHealthzChecks adds the provided health checks to our config to be exposed by the
+// healthz endpoint of our configured apiserver.
+func (c *Config) AddHealthzChecks(healthChecks ...healthz.HealthChecker) {
+	c.HealthzChecks = append(c.HealthzChecks, healthChecks...)
+}
+
+// AddLivezChecks adds the provided health checks to our config to be exposed by the
+// livez endpoint of our configured apiserver.
+func (c *Config) AddLivezChecks(healthChecks ...healthz.HealthChecker) {
+	c.LivezChecks = append(c.LivezChecks, healthChecks...)
 }
 
 // AddReadyzChecks adds a health check to our config to be exposed by the readyz endpoint
@@ -768,6 +813,11 @@ func (c completedConfig) New(name string, delegationTarget DelegationTarget) (*G
 	if c.Serializer == nil {
 		return nil, fmt.Errorf("Genericapiserver.New() called with config.Serializer == nil")
 	}
+	// The encode buffer pool is process-wide; every server in a delegation
+	// chain shares the same gate, so applying it per server is idempotent.
+	if utilfeature.DefaultFeatureGate.Enabled(genericfeatures.AllocatorPoolBufferCap) {
+		runtime.SetMaxPooledBufferCapacity(DefaultMaxPooledEncodeBufferSize)
+	}
 	allowedMediaTypes := defaultAllowedMediaTypes
 	if utilfeature.DefaultFeatureGate.Enabled(genericfeatures.CBORServingAndStorage) {
 		allowedMediaTypes = append(allowedMediaTypes, runtime.ContentTypeCBOR)
@@ -818,6 +868,7 @@ func (c completedConfig) New(name string, delegationTarget DelegationTarget) (*G
 		UnprotectedDebugSocket:         debugSocket,
 
 		listedPathProvider: apiServerHandler,
+		Flagz:              c.Flagz,
 
 		minRequestTimeout:                   time.Duration(c.MinRequestTimeout) * time.Second,
 		ShutdownTimeout:                     c.RequestTimeout,
@@ -971,6 +1022,18 @@ func (c completedConfig) New(name string, delegationTarget DelegationTarget) (*G
 		}
 	}
 
+	if c.LoadReporter != nil {
+		const endpointLoadMetricsHookName = "endpoint-load-metrics-reporter"
+		if !s.isPostStartHookRegistered(endpointLoadMetricsHookName) {
+			if err := s.AddPostStartHook(endpointLoadMetricsHookName, func(hookContext PostStartHookContext) error {
+				go c.LoadReporter.Run(hookContext.Done())
+				return nil
+			}); err != nil {
+				return nil, err
+			}
+		}
+	}
+
 	for _, delegateCheck := range delegationTarget.HealthzChecks() {
 		skip := false
 		for _, existingCheck := range c.HealthzChecks {
@@ -1016,7 +1079,22 @@ func DefaultBuildHandlerChain(apiHandler http.Handler, c *Config) http.Handler {
 	handler := apiHandler
 
 	handler = filterlatency.TrackCompleted(handler)
-	handler = genericapifilters.WithAuthorization(handler, c.Authorization.Authorizer, c.Serializer)
+	if utilfeature.DefaultFeatureGate.Enabled(genericfeatures.ConditionalAuthorization) && c.Authorization.ConditionalAuthorizationRequestClassifier != nil && c.Authorization.ConditionsEnforcerPluginEnabled {
+		var err error
+		handler, err = genericapifilters.WithConditionsAwareAuthorization(handler, c.Authorization.Authorizer, c.Serializer, c.Authorization.ConditionalAuthorizationRequestClassifier)
+		if err != nil {
+			// An error is only returned if the feature gate is off, or the classifier is nil, but that is never the case in this branch,
+			// so this is in practice unreachable.
+			klog.Fatalf("expected to have satisfied the preconditions for WithConditionsAwareAuthorization: %v", err)
+		}
+	} else {
+		handler = genericapifilters.WithAuthorization(handler, c.Authorization.Authorizer, c.Serializer)
+	}
+
+	if utilfeature.DefaultFeatureGate.Enabled(genericfeatures.ConditionalAuthorization) && !c.Authorization.ConditionsEnforcerPluginEnabled {
+		klog.Warningf("ConditionalAuthorization feature gate is on, but the %s admission plugin is disabled", conditionsenforcer.PluginName)
+	}
+
 	handler = filterlatency.TrackStarted(handler, c.TracerProvider, "authorization")
 
 	if c.FlowControl != nil {
@@ -1048,9 +1126,7 @@ func DefaultBuildHandlerChain(apiHandler http.Handler, c *Config) http.Handler {
 
 	// WithTracing comes after authentication so we can allow authenticated
 	// clients to influence sampling.
-	if c.FeatureGate.Enabled(genericfeatures.APIServerTracing) {
-		handler = genericapifilters.WithTracing(handler, c.TracerProvider)
-	}
+	handler = genericapifilters.WithTracing(handler, c.TracerProvider)
 	failedHandler = filterlatency.TrackCompleted(failedHandler)
 	handler = filterlatency.TrackCompleted(handler)
 	handler = genericapifilters.WithAuthentication(handler, c.Authentication.Authenticator, failedHandler, c.Authentication.APIAudiences, c.Authentication.RequestHeaderConfig)
@@ -1090,6 +1166,9 @@ func DefaultBuildHandlerChain(apiHandler http.Handler, c *Config) http.Handler {
 	}
 	handler = genericapifilters.WithRequestInfo(handler, c.RequestInfoResolver)
 	handler = genericapifilters.WithRequestReceivedTimestamp(handler)
+	if c.LoadReporter != nil {
+		handler = loadmetrics.WithEndpointLoadMetrics(handler, c.LoadReporter)
+	}
 	handler = genericapifilters.WithMuxAndDiscoveryComplete(handler, c.lifecycleSignals.MuxAndDiscoveryComplete.Signaled())
 	handler = genericfilters.WithPanicRecovery(handler, c.RequestInfoResolver)
 	handler = genericapifilters.WithAuditInit(handler)

@@ -19,24 +19,20 @@ package cacher
 import (
 	"context"
 	"fmt"
-	"hash"
-	"hash/fnv"
-	"os"
-	"strconv"
+	"reflect"
 	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
+
 	"k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/conversion"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/apiserver/pkg/audit"
 	"k8s.io/apiserver/pkg/features"
 	"k8s.io/apiserver/pkg/storage"
+	"k8s.io/apiserver/pkg/storage/cacher/consistency"
 	"k8s.io/apiserver/pkg/storage/cacher/delegator"
 	"k8s.io/apiserver/pkg/storage/cacher/metrics"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
@@ -44,32 +40,18 @@ import (
 	"k8s.io/klog/v2"
 )
 
-var (
-	// ConsistencyCheckPeriod is the period of checking consistency between etcd and cache.
-	// 5 minutes were proposed to match the default compaction period. It's magnitute higher than
-	// List latency SLO (30 seconds) and timeout (1 minute).
-	ConsistencyCheckPeriod = 5 * time.Minute
-	// panicOnCacheInconsistency enables the consistency checking mechanism for cache.
-	// Based on KUBE_WATCHCACHE_CONSISTENCY_CHECKER environment variable.
-	panicOnCacheInconsistency = false
-)
-
-func init() {
-	panicOnCacheInconsistency, _ = strconv.ParseBool(os.Getenv("KUBE_WATCHCACHE_CONSISTENCY_CHECKER"))
-}
-
 func NewCacheDelegator(cacher *Cacher, storage storage.Interface) *CacheDelegator {
 	d := &CacheDelegator{
 		cacher:  cacher,
 		storage: storage,
 		stopCh:  make(chan struct{}),
 	}
-	if utilfeature.DefaultFeatureGate.Enabled(features.DetectCacheInconsistency) || panicOnCacheInconsistency {
-		d.checker = newConsistencyChecker(cacher.resourcePrefix, cacher.groupResource, cacher.newListFunc, cacher, storage)
+	if utilfeature.DefaultFeatureGate.Enabled(features.DetectCacheInconsistency) || consistency.PanicOnCacheInconsistency {
+		d.checker = consistency.NewChecker(cacher.resourcePrefix, cacher.groupResource, cacher.newListFunc, cacher, storage)
 		d.wg.Add(1)
 		go func() {
 			defer d.wg.Done()
-			d.checker.startChecking(d.stopCh)
+			d.checker.Run(d.stopCh)
 		}()
 	}
 	return d
@@ -78,7 +60,7 @@ func NewCacheDelegator(cacher *Cacher, storage storage.Interface) *CacheDelegato
 type CacheDelegator struct {
 	cacher  *Cacher
 	storage storage.Interface
-	checker *consistencyChecker
+	checker *consistency.Checker
 
 	wg       sync.WaitGroup
 	stopOnce sync.Once
@@ -103,19 +85,63 @@ func (c *CacheDelegator) EnableResourceSizeEstimation(keys storage.KeysFunc) err
 	return c.storage.EnableResourceSizeEstimation(keys)
 }
 
+func (c *CacheDelegator) consistentGetFromCacheEnabled() bool {
+	return !c.cacher.disableConsistentGetFromCache &&
+		utilfeature.DefaultFeatureGate.Enabled(features.ConsistentGetFromCache) &&
+		delegator.ConsistentReadSupported()
+}
+
 func (c *CacheDelegator) Delete(ctx context.Context, key string, out runtime.Object, preconditions *storage.Preconditions, validateDeletion storage.ValidateObjectFunc, cachedExistingObject runtime.Object, opts storage.DeleteOptions) error {
-	// Ignore the suggestion and try to pass down the current version of the object
-	// read from cache.
-	if elem, exists, err := c.cacher.watchCache.GetByKey(key); err != nil {
-		klog.Errorf("GetByKey returned error: %v", err)
-	} else if exists {
-		// DeepCopy the object since we modify resource version when serializing the
-		// current object.
-		currObj := elem.(*storeElement).Object.DeepCopyObject()
-		return c.storage.Delete(ctx, key, out, preconditions, validateDeletion, currObj, opts)
+	expectTransformOrDecodeError := opts.ExpectTransformOrDecodeError && utilfeature.DefaultFeatureGate.Enabled(features.AllowUnsafeMalformedObjectDeletion)
+	canServeDeleteFromCache := !expectTransformOrDecodeError && c.consistentGetFromCacheEnabled()
+	if !canServeDeleteFromCache {
+		return c.deleteUsingStore(ctx, key, out, preconditions, validateDeletion, opts)
 	}
-	// If we couldn't get the object, fallback to no-suggestion.
-	return c.storage.Delete(ctx, key, out, preconditions, validateDeletion, nil, opts)
+	err := c.deleteUsingCache(ctx, key, out, preconditions, validateDeletion)
+	if err != nil {
+		// IsTooLargeResourceVersion occurs when the requested RV is higher than cache's current RV
+		// and cache hasn't caught up within the timeout period.
+		if storage.IsTooLargeResourceVersion(err) {
+			if utilfeature.DefaultFeatureGate.Enabled(features.ConsistentListFromCacheSkipTimeoutFallback) {
+				err = errors.NewTooManyRequests(err.Error(), resourceVersionTooHighRetrySeconds)
+			} else {
+				err = c.deleteUsingStore(ctx, key, out, preconditions, validateDeletion, opts)
+			}
+		}
+	}
+	return err
+}
+
+func (c *CacheDelegator) deleteUsingStore(ctx context.Context, key string, out runtime.Object, preconditions *storage.Preconditions, validateDeletion storage.ValidateObjectFunc, opts storage.DeleteOptions) error {
+	// Ignore the caller's suggestion and try to pass down the current version of the object
+	// read from cache.
+	return c.storage.Delete(ctx, key, out, preconditions, validateDeletion, c.cachedSuggestion(ctx, key, preconditions), opts)
+}
+
+func (c *CacheDelegator) deleteUsingCache(ctx context.Context, key string, out runtime.Object, preconditions *storage.Preconditions, validateDeletion storage.ValidateObjectFunc) error {
+	preparedKey, err := c.cacher.prepareKey(key, false)
+	if err != nil {
+		return err
+	}
+	if _, err := conversion.EnforcePtr(out); err != nil {
+		return fmt.Errorf("unable to convert output object to pointer: %v", err)
+	}
+
+	d := &txnDelegator{
+		cacher:  c.cacher,
+		storage: c.storage,
+		key:     preparedKey,
+	}
+	origState, err := d.getInitialState(ctx, false)
+	if err != nil {
+		return err
+	}
+
+	return storage.ConditionalDelete(ctx, d, preparedKey, out, preconditions, validateDeletion, origState)
+}
+
+func (c *CacheDelegator) DeleteOnce(ctx context.Context, key string, origState *storage.ObjState, out runtime.Object) error {
+	return c.storage.DeleteOnce(ctx, key, origState, out)
 }
 
 func (c *CacheDelegator) Watch(ctx context.Context, key string, opts storage.ListOptions) (watch.Interface, error) {
@@ -129,55 +155,47 @@ func (c *CacheDelegator) Watch(ctx context.Context, key string, opts storage.Lis
 	if !utilfeature.DefaultFeatureGate.Enabled(features.WatchList) && opts.SendInitialEvents != nil {
 		opts.SendInitialEvents = nil
 	}
-	// TODO: we should eventually get rid of this legacy case
-	if utilfeature.DefaultFeatureGate.Enabled(features.WatchFromStorageWithoutResourceVersion) && opts.SendInitialEvents == nil && opts.ResourceVersion == "" {
-		return c.storage.Watch(ctx, key, opts)
-	}
 	return c.cacher.Watch(ctx, key, opts)
 }
 
 func (c *CacheDelegator) Get(ctx context.Context, key string, opts storage.GetOptions, objPtr runtime.Object) error {
-	ctx, span := tracing.Start(ctx, "cacher.Get",
-		attribute.String("audit-id", audit.GetAuditIDTruncated(ctx)),
-		attribute.String("key", key),
-		attribute.String("resource-version", opts.ResourceVersion))
-	defer span.End(500 * time.Millisecond)
-	if opts.ResourceVersion == "" {
-		// If resourceVersion is not specified, serve it from underlying
-		// storage (for backward compatibility).
-		span.AddEvent("About to Get from underlying storage")
+	consistentRead := opts.ResourceVersion == ""
+	if consistentRead {
+		if !c.consistentGetFromCacheEnabled() {
+			return c.storage.Get(ctx, key, opts, objPtr)
+		}
+	}
+	if !c.cacher.Ready() {
+		// If Cache is not initialized, delegator Get requests to storage
+		// as described in https://kep.k8s.io/4568
 		return c.storage.Get(ctx, key, opts, objPtr)
 	}
-
-	if utilfeature.DefaultFeatureGate.Enabled(features.ResilientWatchCacheInitialization) {
-		if !c.cacher.Ready() {
-			// If Cache is not initialized, delegator Get requests to storage
-			// as described in https://kep.k8s.io/4568
-			span.AddEvent("About to Get from underlying storage - cache not initialized")
-			return c.storage.Get(ctx, key, opts, objPtr)
-		}
-	}
-	// If resourceVersion is specified, serve it from cache.
-	// It's guaranteed that the returned value is at least that
-	// fresh as the given resourceVersion.
-	getRV, err := c.cacher.versioner.ParseResourceVersion(opts.ResourceVersion)
-	if err != nil {
+	if _, err := c.cacher.versioner.ParseResourceVersion(opts.ResourceVersion); err != nil {
 		return err
 	}
-	// Do not create a trace - it's not for free and there are tons
-	// of Get requests. We can add it if it will be really needed.
-	if !utilfeature.DefaultFeatureGate.Enabled(features.ResilientWatchCacheInitialization) {
-		if getRV == 0 && !c.cacher.Ready() {
-			// If Cacher is not yet initialized and we don't require any specific
-			// minimal resource version, simply forward the request to storage.
-			return c.storage.Get(ctx, key, opts, objPtr)
+	err := c.cacher.Get(ctx, key, opts, objPtr)
+	if consistentRead {
+		success := "true"
+		fallback := "false"
+		if err != nil {
+			// IsTooLargeResourceVersion occurs when the requested RV is higher than cache's current RV
+			// and cache hasn't caught up within the timeout period.
+			if storage.IsTooLargeResourceVersion(err) {
+				if utilfeature.DefaultFeatureGate.Enabled(features.ConsistentListFromCacheSkipTimeoutFallback) {
+					fallback = "skipped"
+					err = errors.NewTooManyRequests(err.Error(), resourceVersionTooHighRetrySeconds)
+				} else {
+					fallback = "true"
+					err = c.storage.Get(ctx, key, opts, objPtr)
+				}
+			}
+			if err != nil && !storage.IsNotFound(err) {
+				success = "false"
+			}
 		}
-		if err := c.cacher.ready.wait(ctx); err != nil {
-			return errors.NewServiceUnavailable(err.Error())
-		}
+		metrics.ConsistentReadTotal.WithLabelValues(c.cacher.groupResource.Group, c.cacher.groupResource.Resource, success, fallback).Add(1)
 	}
-	span.AddEvent("About to fetch object from cache")
-	return c.cacher.Get(ctx, key, opts, objPtr)
+	return err
 }
 
 func (c *CacheDelegator) GetList(ctx context.Context, key string, opts storage.ListOptions, listObj runtime.Object) error {
@@ -193,23 +211,14 @@ func (c *CacheDelegator) GetList(ctx context.Context, key string, opts storage.L
 		return c.storage.GetList(ctx, key, opts, listObj)
 	}
 
-	listRV, err := c.cacher.versioner.ParseResourceVersion(opts.ResourceVersion)
-	if err != nil {
+	if _, err := c.cacher.versioner.ParseResourceVersion(opts.ResourceVersion); err != nil {
 		return err
 	}
 
-	if utilfeature.DefaultFeatureGate.Enabled(features.ResilientWatchCacheInitialization) {
-		if !c.cacher.Ready() && shouldDelegateListOnNotReadyCache(opts) {
-			// If Cacher is not initialized, delegator List requests to storage
-			// as described in https://kep.k8s.io/4568
-			return c.storage.GetList(ctx, key, opts, listObj)
-		}
-	} else {
-		if listRV == 0 && !c.cacher.Ready() {
-			// If Cacher is not yet initialized and we don't require any specific
-			// minimal resource version, simply forward the request to storage.
-			return c.storage.GetList(ctx, key, opts, listObj)
-		}
+	if !c.cacher.Ready() && shouldDelegateListOnNotReadyCache(opts) {
+		// If Cacher is not initialized, delegator List requests to storage
+		// as described in https://kep.k8s.io/4568
+		return c.storage.GetList(ctx, key, opts, listObj)
 	}
 	err = c.cacher.GetList(ctx, key, opts, listObj)
 	success := "true"
@@ -220,10 +229,15 @@ func (c *CacheDelegator) GetList(ctx context.Context, key string, opts storage.L
 		}
 		if result.ConsistentRead {
 			// IsTooLargeResourceVersion occurs when the requested RV is higher than cache's current RV
-			// and cache hasn't caught up within the timeout period. Fall back to etcd.
+			// and cache hasn't caught up within the timeout period.
 			if storage.IsTooLargeResourceVersion(err) {
-				fallback = "true"
-				err = c.storage.GetList(ctx, key, opts, listObj)
+				if utilfeature.DefaultFeatureGate.Enabled(features.ConsistentListFromCacheSkipTimeoutFallback) {
+					fallback = "skipped"
+					err = errors.NewTooManyRequests(err.Error(), resourceVersionTooHighRetrySeconds)
+				} else {
+					fallback = "true"
+					err = c.storage.GetList(ctx, key, opts, listObj)
+				}
 			}
 			if err != nil {
 				success = "false"
@@ -247,18 +261,75 @@ func shouldDelegateListOnNotReadyCache(opts storage.ListOptions) bool {
 }
 
 func (c *CacheDelegator) GuaranteedUpdate(ctx context.Context, key string, destination runtime.Object, ignoreNotFound bool, preconditions *storage.Preconditions, tryUpdate storage.UpdateFunc, cachedExistingObject runtime.Object) error {
-	// Ignore the suggestion and try to pass down the current version of the object
+	if !c.consistentGetFromCacheEnabled() {
+		return c.updateUsingStore(ctx, key, destination, ignoreNotFound, preconditions, tryUpdate)
+	}
+	err := c.updateUsingCache(ctx, key, destination, ignoreNotFound, preconditions, tryUpdate)
+	if err != nil {
+		// IsTooLargeResourceVersion occurs when the requested RV is higher than cache's current RV
+		// and cache hasn't caught up within the timeout period.
+		if storage.IsTooLargeResourceVersion(err) {
+			if utilfeature.DefaultFeatureGate.Enabled(features.ConsistentListFromCacheSkipTimeoutFallback) {
+				err = errors.NewTooManyRequests(err.Error(), resourceVersionTooHighRetrySeconds)
+			} else {
+				err = c.updateUsingStore(ctx, key, destination, ignoreNotFound, preconditions, tryUpdate)
+			}
+		}
+	}
+	return err
+}
+
+func (c *CacheDelegator) updateUsingStore(ctx context.Context, key string, destination runtime.Object, ignoreNotFound bool, preconditions *storage.Preconditions, tryUpdate storage.UpdateFunc) error {
+	// Ignore the caller's suggestion and try to pass down the current version of the object
 	// read from cache.
-	if elem, exists, err := c.cacher.watchCache.GetByKey(key); err != nil {
+	return c.storage.GuaranteedUpdate(ctx, key, destination, ignoreNotFound, preconditions, tryUpdate, c.cachedSuggestion(ctx, key, preconditions))
+}
+
+func (c *CacheDelegator) updateUsingCache(ctx context.Context, key string, destination runtime.Object, ignoreNotFound bool, preconditions *storage.Preconditions, tryUpdate storage.UpdateFunc) error {
+	preparedKey, err := c.cacher.prepareKey(key, false)
+	if err != nil {
+		return err
+	}
+	if _, err := conversion.EnforcePtr(destination); err != nil {
+		return fmt.Errorf("unable to convert output object to pointer: %v", err)
+	}
+
+	ctx, span := tracing.Start(ctx, "cacher.GuaranteedUpdate",
+		attribute.String("audit-id", audit.GetAuditIDTruncated(ctx)),
+		attribute.String("key", key),
+		attribute.String("type", reflect.TypeOf(destination).String()),
+		attribute.String("group", c.cacher.groupResource.Group),
+		attribute.String("resource", c.cacher.groupResource.Resource))
+	defer span.End(500 * time.Millisecond)
+
+	d := &txnDelegator{
+		cacher:  c.cacher,
+		storage: c.storage,
+		key:     preparedKey,
+	}
+	origState, err := d.getInitialState(ctx, ignoreNotFound)
+	if err != nil {
+		return err
+	}
+	span.AddEvent("initial value restored")
+
+	return storage.GuaranteedUpdate(ctx, d, preparedKey, destination, ignoreNotFound, preconditions, tryUpdate, origState)
+}
+
+func (c *CacheDelegator) cachedSuggestion(ctx context.Context, key string, preconditions *storage.Preconditions) runtime.Object {
+	if obj, exists, err := c.cacher.get(ctx, key, "0", true); err != nil {
 		klog.Errorf("GetByKey returned error: %v", err)
-	} else if exists {
+	} else if exists && preconditions.Check(key, obj) == nil {
 		// DeepCopy the object since we modify resource version when serializing the
 		// current object.
-		currObj := elem.(*storeElement).Object.DeepCopyObject()
-		return c.storage.GuaranteedUpdate(ctx, key, destination, ignoreNotFound, preconditions, tryUpdate, currObj)
+		return obj.DeepCopyObject()
 	}
 	// If we couldn't get the object, fallback to no-suggestion.
-	return c.storage.GuaranteedUpdate(ctx, key, destination, ignoreNotFound, preconditions, tryUpdate, nil)
+	return nil
+}
+
+func (c *CacheDelegator) UpdateOnce(ctx context.Context, key string, origState *storage.ObjState, obj runtime.Object, ttl uint64, destination runtime.Object, ignoreNotFound bool) (*storage.ObjState, error) {
+	return c.storage.UpdateOnce(ctx, key, origState, obj, ttl, destination, ignoreNotFound)
 }
 
 func (c *CacheDelegator) Stats(ctx context.Context) (storage.Stats, error) {
@@ -288,172 +359,4 @@ func (c *CacheDelegator) Stop() {
 		close(c.stopCh)
 	})
 	c.wg.Wait()
-}
-
-func newConsistencyChecker(resourcePrefix string, groupResource schema.GroupResource, newListFunc func() runtime.Object, cacher cacher, etcd getLister) *consistencyChecker {
-	return &consistencyChecker{
-		groupResource:  groupResource,
-		resourcePrefix: resourcePrefix,
-		newListFunc:    newListFunc,
-		cacher:         cacher,
-		etcd:           etcd,
-	}
-}
-
-type consistencyChecker struct {
-	resourcePrefix string
-	groupResource  schema.GroupResource
-	newListFunc    func() runtime.Object
-
-	cacher cacher
-	etcd   getLister
-}
-
-type cacher interface {
-	getLister
-	Ready() bool
-	MarkConsistent(bool)
-}
-
-type getLister interface {
-	GetList(ctx context.Context, key string, opts storage.ListOptions, listObj runtime.Object) error
-}
-
-func (c consistencyChecker) startChecking(stopCh <-chan struct{}) {
-	klog.V(3).InfoS("Cache consistency check start", "group", c.groupResource.Group, "resource", c.groupResource.Resource)
-	jitter := 0.5 // Period between [interval, interval * (1.0 + jitter)]
-	sliding := true
-	// wait.JitterUntilWithContext starts work immediately, so wait first.
-	select {
-	case <-time.After(wait.Jitter(ConsistencyCheckPeriod, jitter)):
-	case <-stopCh:
-	}
-	wait.JitterUntilWithContext(wait.ContextForChannel(stopCh), c.check, ConsistencyCheckPeriod, jitter, sliding)
-}
-
-func (c *consistencyChecker) check(ctx context.Context) {
-	digests, err := c.calculateDigests(ctx)
-	if err != nil {
-		klog.ErrorS(err, "Cache consistency check error", "group", c.groupResource.Group, "resource", c.groupResource.Resource)
-		metrics.StorageConsistencyCheckTotal.WithLabelValues(c.groupResource.Group, c.groupResource.Resource, "error").Inc()
-		return
-	}
-	if digests.CacheDigest == digests.EtcdDigest {
-		klog.V(3).InfoS("Cache consistency check passed", "group", c.groupResource.Group, "resource", c.groupResource.Resource, "resourceVersion", digests.ResourceVersion, "digest", digests.CacheDigest)
-		metrics.StorageConsistencyCheckTotal.WithLabelValues(c.groupResource.Group, c.groupResource.Resource, "success").Inc()
-		c.cacher.MarkConsistent(true)
-		return
-	}
-	klog.ErrorS(nil, "Cache consistency check failed", "group", c.groupResource.Group, "resource", c.groupResource.Resource, "resourceVersion", digests.ResourceVersion, "etcdDigest", digests.EtcdDigest, "cacheDigest", digests.CacheDigest)
-	metrics.StorageConsistencyCheckTotal.WithLabelValues(c.groupResource.Group, c.groupResource.Resource, "failure").Inc()
-	if panicOnCacheInconsistency {
-		panic(fmt.Sprintf("Cache consistency check failed, group: %q, resource: %q, resourceVersion: %q, etcdDigest: %q, cacheDigest: %q", c.groupResource.Group, c.groupResource.Resource, digests.ResourceVersion, digests.EtcdDigest, digests.CacheDigest))
-	}
-	c.cacher.MarkConsistent(false)
-}
-
-func (c *consistencyChecker) calculateDigests(ctx context.Context) (*storageDigest, error) {
-	if !c.cacher.Ready() {
-		return nil, fmt.Errorf("cache is not ready")
-	}
-	cacheDigest, cacheResourceVersion, err := c.calculateStoreDigest(ctx, c.cacher, "0", 0)
-	if err != nil {
-		return nil, fmt.Errorf("failed calculating cache digest: %w", err)
-	}
-	etcdDigest, etcdResourceVersion, err := c.calculateStoreDigest(ctx, c.etcd, cacheResourceVersion, storageWatchListPageSize)
-	if err != nil {
-		return nil, fmt.Errorf("failed calculating etcd digest: %w", err)
-	}
-	if cacheResourceVersion != etcdResourceVersion {
-		return nil, fmt.Errorf("etcd returned different resource version then expected, cache: %q, etcd: %q", cacheResourceVersion, etcdResourceVersion)
-	}
-	return &storageDigest{
-		ResourceVersion: cacheResourceVersion,
-		CacheDigest:     cacheDigest,
-		EtcdDigest:      etcdDigest,
-	}, nil
-}
-
-type storageDigest struct {
-	ResourceVersion string
-	CacheDigest     string
-	EtcdDigest      string
-}
-
-func (c *consistencyChecker) calculateStoreDigest(ctx context.Context, store getLister, resourceVersion string, limit int64) (digest, rv string, err error) {
-	opts := storage.ListOptions{
-		Recursive:       true,
-		Predicate:       storage.Everything,
-		ResourceVersion: resourceVersion,
-	}
-	opts.Predicate.Limit = limit
-	if resourceVersion == "0" {
-		opts.ResourceVersionMatch = metav1.ResourceVersionMatchNotOlderThan
-	} else {
-		opts.ResourceVersionMatch = metav1.ResourceVersionMatchExact
-	}
-	h := fnv.New64()
-	for {
-		resp := c.newListFunc()
-		err = store.GetList(ctx, c.resourcePrefix, opts, resp)
-		if err != nil {
-			return "", "", err
-		}
-		err = addListToDigest(h, resp)
-		if err != nil {
-			return "", "", err
-		}
-		list, err := meta.ListAccessor(resp)
-		if err != nil {
-			return "", "", err
-		}
-		if resourceVersion == "0" {
-			resourceVersion = list.GetResourceVersion()
-		}
-		continueToken := list.GetContinue()
-		if continueToken == "" {
-			return fmt.Sprintf("%x", h.Sum64()), resourceVersion, nil
-		}
-		opts.Predicate.Continue = continueToken
-		opts.ResourceVersion = ""
-		opts.ResourceVersionMatch = ""
-	}
-}
-
-func addListToDigest(h hash.Hash64, list runtime.Object) error {
-	return meta.EachListItem(list, func(obj runtime.Object) error {
-		objectMeta, err := meta.Accessor(obj)
-		if err != nil {
-			return err
-		}
-		err = addObjectToDigest(h, objectMeta)
-		if err != nil {
-			return err
-		}
-		return nil
-	})
-}
-
-func addObjectToDigest(h hash.Hash64, objectMeta metav1.Object) error {
-	_, err := h.Write([]byte(objectMeta.GetNamespace()))
-	if err != nil {
-		return err
-	}
-	_, err = h.Write([]byte("/"))
-	if err != nil {
-		return err
-	}
-	_, err = h.Write([]byte(objectMeta.GetName()))
-	if err != nil {
-		return err
-	}
-	_, err = h.Write([]byte("/"))
-	if err != nil {
-		return err
-	}
-	_, err = h.Write([]byte(objectMeta.GetResourceVersion()))
-	if err != nil {
-		return err
-	}
-	return nil
 }

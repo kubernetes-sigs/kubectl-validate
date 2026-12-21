@@ -146,6 +146,10 @@ type TLSConfig struct {
 	// Must be configured if TCPTransport.URL is prefixed with https://
 	// +optional
 	ClientCert string
+
+	// tlsServerName is used to check server certificate. If tlsServerName is empty, the hostname used to contact the server is used.
+	// +optional
+	TLSServerName string
 }
 
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
@@ -397,6 +401,33 @@ type WebhookConfiguration struct {
 	//      - If failurePolicy=Deny, then the webhook rejects the request
 	//      - If failurePolicy=NoOpinion, then the error is ignored and the webhook is skipped
 	MatchConditions []WebhookMatchCondition
+
+	// ConditionsReview defines the configuration for evaluating authorization
+	// conditions via AuthorizationConditionsReview. When set, enables
+	// conditional authorization support for this webhook authorizer.
+	// The conditions review endpoint is reached via the given context
+	// within the same kubeconfig file specified in ConnectionInfo.
+	// +optional
+	ConditionsReview *ConditionsReviewConfiguration
+}
+
+// ConditionsReviewConfiguration configures the connection to the conditions
+// review endpoint for conditional authorization.
+type ConditionsReviewConfiguration struct {
+	// version is the API version of AuthorizationConditionsReview to use.
+	// Valid values: v1alpha1
+	// Required.
+	Version string
+
+	// kubeConfigContextName is the name of the context within the webhook's
+	// kubeconfig file to use for conditions review requests.
+	// Can only be specified when connectionInfo.type = KubeConfigFile.
+	// If unset and connectionInfo.type = KubeConfigFile, the default kubeconfig
+	// context is used, which means the API server sends both SubjectAccessReview and
+	// AuthorizationConditionsReview payloads to the same HTTP endpoint, and the
+	// caller must distinguish between these through TypeMeta information.
+	// Optional.
+	KubeConfigContextName string
 }
 
 type WebhookConnectionInfo struct {
