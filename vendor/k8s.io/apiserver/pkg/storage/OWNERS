@@ -3,17 +3,17 @@
 approvers:
   - liggitt
   - wojtek-t
+  - serathius
 reviewers:
-  - smarterclayton
   - wojtek-t
   - deads2k
   - caesarxuchao
-  - mikedanese
   - liggitt
   - ingvagabund
   - enj
   - stevekuznetsov
   - MadhavJivrajani
+  - serathius
 emeritus_approvers:
   - xiang90
   - timothysc

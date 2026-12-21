@@ -26,7 +26,7 @@ import (
 
 // AdmissionConfiguration provides versioned configuration for admission controllers.
 type AdmissionConfiguration struct {
-	metav1.TypeMeta `json:",inline"`
+	metav1.TypeMeta `json:""`
 
 	// Plugins allows specifying a configuration per admission control plugin.
 	// +optional
@@ -54,7 +54,7 @@ type AdmissionPluginConfiguration struct {
 
 // AuthenticationConfiguration provides versioned configuration for authentication.
 type AuthenticationConfiguration struct {
-	metav1.TypeMeta
+	metav1.TypeMeta `json:""`
 
 	// jwt is a list of authenticator to authenticate Kubernetes users using
 	// JWT compliant tokens. The authenticator will attempt to parse a raw ID token,
@@ -419,7 +419,7 @@ type UserValidationRule struct {
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
 
 type AuthorizationConfiguration struct {
-	metav1.TypeMeta
+	metav1.TypeMeta `json:""`
 
 	// Authorizers is an ordered list of authorizers to
 	// authorize requests against.
@@ -520,6 +520,35 @@ type WebhookConfiguration struct {
 	//      - If failurePolicy=Deny, then the webhook rejects the request
 	//      - If failurePolicy=NoOpinion, then the error is ignored and the webhook is skipped
 	MatchConditions []WebhookMatchCondition `json:"matchConditions"`
+
+	// conditionsReview defines the configuration for evaluating authorization
+	// conditions via AuthorizationConditionsReview. When set, enables
+	// conditional authorization support for this webhook authorizer.
+	// The conditions review endpoint is reached via the given context
+	// within the same kubeconfig file specified in connectionInfo.
+	// +optional
+	ConditionsReview *ConditionsReviewConfiguration `json:"conditionsReview,omitempty"`
+}
+
+// ConditionsReviewConfiguration configures the connection to the conditions
+// review endpoint for conditional authorization.
+type ConditionsReviewConfiguration struct {
+	// version is the API version of AuthorizationConditionsReview to use.
+	// Valid values: v1alpha1
+	// Required.
+	// +required
+	Version string `json:"version"`
+
+	// kubeConfigContextName is the name of the context within the webhook's
+	// kubeconfig file to use for conditions review requests.
+	// Can only be specified when connectionInfo.type = KubeConfigFile.
+	// If unset and connectionInfo.type = KubeConfigFile, the default kubeconfig
+	// context is used, which means the API server sends both SubjectAccessReview and
+	// AuthorizationConditionsReview payloads to the same HTTP endpoint, and the
+	// caller must distinguish between these through TypeMeta information.
+	// Optional.
+	// +optional
+	KubeConfigContextName string `json:"kubeConfigContextName,omitempty"`
 }
 
 type WebhookConnectionInfo struct {
@@ -558,8 +587,8 @@ type WebhookMatchCondition struct {
 
 // TracingConfiguration provides versioned configuration for tracing clients.
 type TracingConfiguration struct {
-	metav1.TypeMeta `json:",inline"`
+	metav1.TypeMeta `json:""`
 
 	// Embed the component config tracing configuration struct
-	tracingapi.TracingConfiguration `json:",inline"`
+	tracingapi.TracingConfiguration `json:""`
 }

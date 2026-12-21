@@ -49,6 +49,7 @@ import (
 	discoveryendpoint "k8s.io/apiserver/pkg/endpoints/discovery/aggregated"
 	"k8s.io/apiserver/pkg/features"
 	"k8s.io/apiserver/pkg/registry/rest"
+	"k8s.io/apiserver/pkg/server/flagz"
 	"k8s.io/apiserver/pkg/server/healthz"
 	"k8s.io/apiserver/pkg/server/routes"
 	"k8s.io/apiserver/pkg/server/statusz"
@@ -60,6 +61,7 @@ import (
 	zpagesfeatures "k8s.io/component-base/zpages/features"
 	"k8s.io/klog/v2"
 	openapibuilder3 "k8s.io/kube-openapi/pkg/builder3"
+	"k8s.io/kube-openapi/pkg/cached"
 	openapicommon "k8s.io/kube-openapi/pkg/common"
 	"k8s.io/kube-openapi/pkg/handler"
 	"k8s.io/kube-openapi/pkg/handler3"
@@ -112,6 +114,9 @@ type GenericAPIServer struct {
 
 	// LoopbackClientConfig is a config for a privileged loopback connection to the API server
 	LoopbackClientConfig *restclient.Config
+
+	// Flagz is used to set up flagz endpoint.
+	Flagz flagz.Reader
 
 	// minRequestTimeout is how short the request timeout can be.  This is used to build the RESTHandler
 	minRequestTimeout time.Duration
@@ -182,8 +187,10 @@ type GenericAPIServer struct {
 	OpenAPIV3VersionedService *handler3.OpenAPIService
 
 	// StaticOpenAPISpec is the spec derived from the restful container endpoints.
-	// It is set during PrepareRun.
-	StaticOpenAPISpec *spec.Swagger
+	// It is set during PrepareRun. The spec is built on the first Get, or during
+	// PrepareRun itself unless the OpenAPIV2LazyBuild feature gate is enabled;
+	// the result, including a build error, is kept for the life of the server.
+	StaticOpenAPISpec cached.Value[*spec.Swagger]
 
 	// PostStartHooks are each called after the server has started listening, in a separate go func for each
 	// with no guarantee of ordering between them.  The map key is a name used for error reporting.
@@ -210,7 +217,7 @@ type GenericAPIServer struct {
 	// Authorizer determines whether a user is allowed to make a certain request. The Handler does a preliminary
 	// authorization check using the request URI but it may be necessary to make additional checks, such as in
 	// the create-on-update case
-	Authorizer authorizer.Authorizer
+	Authorizer authorizer.UnconditionalAuthorizer
 
 	// EquivalentResourceRegistry provides information about resources equivalent to a given resource,
 	// and the kind associated with a given resource. As resources are installed, they are registered here.
@@ -444,6 +451,15 @@ func (s *GenericAPIServer) PrepareRun() preparedGenericAPIServer {
 		s.OpenAPIVersionedService, s.StaticOpenAPISpec = routes.OpenAPI{
 			Config: s.openAPIConfig,
 		}.InstallV2(s.Handler.GoRestfulContainer, s.Handler.NonGoRestfulMux)
+		if !utilfeature.DefaultFeatureGate.Enabled(features.OpenAPIV2LazyBuild) {
+			// Build the spec now, so that a broken spec fails startup as it
+			// always has. With the gate enabled the first request builds it
+			// instead and nothing is retained for an endpoint that is never
+			// requested.
+			if _, _, err := s.StaticOpenAPISpec.Get(); err != nil {
+				klog.Fatalf("Failed to build open api spec for root: %v", err)
+			}
+		}
 	}
 
 	if s.openAPIV3Config != nil && !s.skipOpenAPIInstallation {
@@ -463,8 +479,15 @@ func (s *GenericAPIServer) PrepareRun() preparedGenericAPIServer {
 	}
 	s.installReadyz()
 
+	componentName := "apiserver"
+	if utilfeature.DefaultFeatureGate.Enabled(zpagesfeatures.ComponentFlagz) {
+		if s.Flagz != nil {
+			flagz.Install(s.Handler.NonGoRestfulMux, componentName, s.Flagz)
+		}
+	}
+	// statusz is installed last so that it can list all the paths that have been registered
 	if utilfeature.DefaultFeatureGate.Enabled(zpagesfeatures.ComponentStatusz) {
-		statusz.Install(s.Handler.NonGoRestfulMux, "apiserver", statusz.NewRegistry(s.EffectiveVersion, statusz.WithListedPaths(s.ListedPaths())))
+		statusz.Install(s.Handler.NonGoRestfulMux, componentName, statusz.NewRegistry(s.EffectiveVersion, statusz.WithListedPaths(s.ListedPaths())))
 	}
 
 	return preparedGenericAPIServer{s}
@@ -511,6 +534,9 @@ func (s preparedGenericAPIServer) Run(stopCh <-chan struct{}) error {
 // |           |                      |                                        |                  |
 // |           |         (NonLongRunningRequestWaitGroup::Wait)   (WatchRequestWaitGroup::Wait)   |
 // |           |                      |                                        |                  |
+// |           |                      |                                   (on entry)              |
+// |           |                      |             WatchRequestsDraining (watchDrainingCh)       |
+// |           |                      |                                        |                  |
 // |           |                      |------------------|---------------------|                  |
 // |           |                                         |                                        |
 // |           |                         InFlightRequestsDrained (drainedCh)                      |
@@ -533,7 +559,7 @@ func (s preparedGenericAPIServer) RunWithContext(ctx context.Context) error {
 	// If UDS profiling is enabled, start a local http server listening on that socket
 	if s.UnprotectedDebugSocket != nil {
 		go func() {
-			defer utilruntime.HandleCrash()
+			defer utilruntime.HandleCrashWithContext(ctx)
 			klog.Error(s.UnprotectedDebugSocket.RunWithContext(ctx))
 		}()
 	}
@@ -663,8 +689,15 @@ func (s preparedGenericAPIServer) RunWithContext(ctx context.Context) error {
 
 	// wait for all in-flight watches to finish
 	activeWatchesDrainedCh := make(chan struct{})
+	watchDrainingCh := s.lifecycleSignals.WatchRequestsDraining
+	go func() {
+		<-watchDrainingCh.Signaled()
+		klog.V(1).InfoS("[graceful-termination] shutdown event", "name", watchDrainingCh.Name())
+	}()
 	go func() {
 		defer close(activeWatchesDrainedCh)
+		// in case we return before the rate limiter factory signals it
+		defer watchDrainingCh.Signal()
 
 		<-notAcceptingNewRequestCh.Signaled()
 		if s.ShutdownWatchTerminationGracePeriod <= time.Duration(0) {
@@ -686,6 +719,10 @@ func (s preparedGenericAPIServer) RunWithContext(ctx context.Context) error {
 			}
 
 			ctx, cancel := context.WithTimeout(context.Background(), grace)
+
+			// every Done that follows is rate limited, see RateLimiterFactoryFunc
+			watchDrainingCh.Signal()
+
 			// We don't expect more than one token to be consumed
 			// in a single Wait call, so setting burst to 1.
 			return rate.NewLimiter(rate.Limit(qps), 1), ctx, cancel
@@ -1006,15 +1043,12 @@ func (s *GenericAPIServer) newAPIGroupVersion(apiGroupInfo *APIGroupInfo, groupV
 // NewDefaultAPIGroupInfo returns an APIGroupInfo stubbed with "normal" values
 // exposed for easier composition from other packages
 func NewDefaultAPIGroupInfo(group string, scheme *runtime.Scheme, parameterCodec runtime.ParameterCodec, codecs serializer.CodecFactory) APIGroupInfo {
-	opts := []serializer.CodecFactoryOptionsMutator{}
+	opts := []serializer.CodecFactoryOptionsMutator{
+		serializer.WithStreamingCollectionEncodingToJSON(),
+		serializer.WithStreamingCollectionEncodingToProtobuf(),
+	}
 	if utilfeature.DefaultFeatureGate.Enabled(features.CBORServingAndStorage) {
 		opts = append(opts, serializer.WithSerializer(cbor.NewSerializerInfo))
-	}
-	if utilfeature.DefaultFeatureGate.Enabled(features.StreamingCollectionEncodingToJSON) {
-		opts = append(opts, serializer.WithStreamingCollectionEncodingToJSON())
-	}
-	if utilfeature.DefaultFeatureGate.Enabled(features.StreamingCollectionEncodingToProtobuf) {
-		opts = append(opts, serializer.WithStreamingCollectionEncodingToProtobuf())
 	}
 	if len(opts) != 0 {
 		codecs = serializer.NewCodecFactory(scheme, opts...)

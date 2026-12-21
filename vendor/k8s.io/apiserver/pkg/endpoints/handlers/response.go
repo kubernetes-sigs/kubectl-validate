@@ -23,6 +23,7 @@ import (
 	"io"
 	"net/http"
 	"reflect"
+	"slices"
 
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -36,7 +37,6 @@ import (
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/apiserver/pkg/endpoints/handlers/negotiation"
 	"k8s.io/apiserver/pkg/endpoints/handlers/responsewriters"
-	"k8s.io/apiserver/pkg/endpoints/metrics"
 	endpointsrequest "k8s.io/apiserver/pkg/endpoints/request"
 	"k8s.io/apiserver/pkg/storage"
 	"k8s.io/apiserver/pkg/util/apihelpers"
@@ -57,17 +57,21 @@ type watchEmbeddedEncoder struct {
 	tableOptions *metav1.TableOptions
 	scope        *RequestScope
 
+	// drop lists the field paths omitted from the encoded object.
+	drop []string
+
 	// identifier of the encoder, computed lazily
 	identifier runtime.Identifier
 }
 
-func newWatchEmbeddedEncoder(ctx context.Context, encoder runtime.Encoder, target *schema.GroupVersionKind, tableOptions *metav1.TableOptions, scope *RequestScope) *watchEmbeddedEncoder {
+func newWatchEmbeddedEncoder(ctx context.Context, encoder runtime.Encoder, target *schema.GroupVersionKind, tableOptions *metav1.TableOptions, drop []string, scope *RequestScope) *watchEmbeddedEncoder {
 	return &watchEmbeddedEncoder{
 		encoder:      encoder,
 		ctx:          ctx,
 		target:       target,
 		tableOptions: tableOptions,
 		scope:        scope,
+		drop:         drop,
 	}
 }
 
@@ -80,7 +84,7 @@ func (e *watchEmbeddedEncoder) Encode(obj runtime.Object, w io.Writer) error {
 }
 
 func (e *watchEmbeddedEncoder) doEncode(obj runtime.Object, w io.Writer) error {
-	result, err := doTransformObject(e.ctx, obj, e.tableOptions, e.target, e.scope)
+	result, err := doTransformObject(e.ctx, obj, e.tableOptions, e.target, e.drop, e.scope)
 	if err != nil {
 		utilruntime.HandleError(fmt.Errorf("failed to transform object %v: %v", reflect.TypeOf(obj), err))
 		result = obj
@@ -113,22 +117,26 @@ type watchEmbeddedEncoderIdentifier struct {
 	Target    string              `json:"target,omitempty"`
 	Options   metav1.TableOptions `json:"options,omitempty"`
 	NoHeaders bool                `json:"noHeaders,omitempty"`
+	Drop      []string            `json:"drop,omitempty"`
 }
 
 func (e *watchEmbeddedEncoder) embeddedIdentifier() runtime.Identifier {
-	if e.target == nil {
-		// If no conversion is performed, we effective only use
+	if e.target == nil && len(e.drop) == 0 {
+		// If no transformation is performed, we effective only use
 		// the embedded identifier.
 		return e.encoder.Identifier()
 	}
 	identifier := watchEmbeddedEncoderIdentifier{
 		Name:    "watch-embedded",
 		Encoder: string(e.encoder.Identifier()),
-		Target:  e.target.String(),
+		Drop:    e.drop,
 	}
-	if e.target.Kind == "Table" && e.tableOptions != nil {
-		identifier.Options = *e.tableOptions
-		identifier.NoHeaders = e.tableOptions.NoHeaders
+	if e.target != nil {
+		identifier.Target = e.target.String()
+		if e.target.Kind == "Table" && e.tableOptions != nil {
+			identifier.Options = *e.tableOptions
+			identifier.NoHeaders = e.tableOptions.NoHeaders
+		}
 	}
 
 	result, err := json.Marshal(identifier)
@@ -193,7 +201,6 @@ func (e *watchEncoder) doEncode(obj runtime.Object, event watch.Event, w io.Writ
 		Type:   string(event.Type),
 		Object: runtime.RawExtension{Raw: e.buffer.Bytes()},
 	}
-	metrics.WatchEventsSizes.WithContext(e.ctx).WithLabelValues(e.groupVersionResource.Group, e.groupVersionResource.Version, e.groupVersionResource.Resource).Observe(float64(len(outEvent.Object.Raw)))
 
 	defer e.eventBuffer.Reset()
 	if err := e.encoder.Encode(outEvent, e.eventBuffer); err != nil {
@@ -246,9 +253,15 @@ func (e *watchEncoder) typeIdentifier(eventType watch.EventType) runtime.Identif
 }
 
 // doTransformResponseObject is used for handling all requests, including watch.
-func doTransformObject(ctx context.Context, obj runtime.Object, opts interface{}, target *schema.GroupVersionKind, scope *RequestScope) (runtime.Object, error) {
+func doTransformObject(ctx context.Context, obj runtime.Object, opts interface{}, target *schema.GroupVersionKind, drop []string, scope *RequestScope) (runtime.Object, error) {
 	if _, ok := obj.(*metav1.Status); ok {
 		return obj, nil
+	}
+
+	// Drop before converting, so Table and PartialObjectMetadata omit the
+	// fields too. The watchEmbeddedEncoder identifier accounts for drop.
+	if slices.Contains(drop, "metadata.managedFields") {
+		obj = dropManagedFields(obj)
 	}
 
 	switch {
@@ -332,7 +345,7 @@ func transformResponseObject(ctx context.Context, scope *RequestScope, req *http
 
 	var obj runtime.Object
 	do := func() {
-		obj, err = doTransformObject(ctx, result, options, mediaType.Convert, scope)
+		obj, err = doTransformObject(ctx, result, options, mediaType.Convert, mediaType.Drop, scope)
 	}
 	endpointsrequest.TrackTransformResponseObjectLatency(ctx, do)
 
@@ -460,6 +473,9 @@ func asPartialObjectMetadataList(result runtime.Object, groupVersion schema.Grou
 		list.ResourceVersion = li.GetResourceVersion()
 		list.Continue = li.GetContinue()
 		list.RemainingItemCount = li.GetRemainingItemCount()
+		if sharded, ok := result.(metav1.ShardedListInterface); ok {
+			list.ShardInfo = sharded.GetShardInfo()
+		}
 		return list, nil
 
 	case groupVersion == metav1.SchemeGroupVersion:
@@ -480,6 +496,9 @@ func asPartialObjectMetadataList(result runtime.Object, groupVersion schema.Grou
 		list.ResourceVersion = li.GetResourceVersion()
 		list.Continue = li.GetContinue()
 		list.RemainingItemCount = li.GetRemainingItemCount()
+		if sharded, ok := result.(metav1.ShardedListInterface); ok {
+			list.ShardInfo = sharded.GetShardInfo()
+		}
 		return list, nil
 
 	default:

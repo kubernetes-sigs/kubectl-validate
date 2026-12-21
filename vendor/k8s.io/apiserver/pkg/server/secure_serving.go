@@ -39,6 +39,10 @@ import (
 
 const (
 	defaultKeepAlivePeriod = 3 * time.Minute
+
+	// 1 MiB MaxHeaderBytes / 64 bytes per value (~16 for header and ~48 for value) bounds tiny-header floods
+	// while allowing thousands of identity groups sent one per header line.
+	maxHeaderValueCount = 16384
 )
 
 // tlsConfig produces the tls.Config to serve with.
@@ -70,6 +74,9 @@ func (s *SecureServingInfo) tlsConfig(stopCh <-chan struct{}) (*tls.Config, erro
 				}
 			}
 		}
+	}
+	if len(s.CurvePreferences) > 0 {
+		tlsConfig.CurvePreferences = s.CurvePreferences
 	}
 
 	if s.ClientCA != nil {
@@ -171,6 +178,8 @@ func (s *SecureServingInfo) Serve(handler http.Handler, shutdownTimeout time.Dur
 		IdleTimeout:       90 * time.Second, // matches http.DefaultTransport keep-alive timeout
 		ReadHeaderTimeout: 32 * time.Second, // just shy of requestTimeoutUpperBound
 	}
+
+	secureServer.MaxHeaderValueCount = maxHeaderValueCount
 
 	if !s.DisableHTTP2 {
 		// At least 99% of serialized resources in surveyed clusters were smaller than 256kb.
